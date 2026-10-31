@@ -779,6 +779,7 @@ static void ggml_backend_metal_device_get_props(ggml_backend_dev_t dev, ggml_bac
         /* .events                = */ true,
         /* .mmap_support          = */ true,
         /* .fast_async_host_input = */ false,
+        /* .async_copy_in_order   = */ false,
     };
 }
 

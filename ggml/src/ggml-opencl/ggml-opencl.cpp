@@ -2731,6 +2731,7 @@ static void ggml_backend_opencl_device_get_props(ggml_backend_dev_t dev, struct 
         /* .events                = */ false,
         /* .mmap_support          = */ false,
         /* .fast_async_host_input = */ false,
+        /* .async_copy_in_order   = */ false,
     };
 }
 

@@ -20120,6 +20120,7 @@ static void ggml_backend_vk_device_get_props(ggml_backend_dev_t dev, struct ggml
         /* .events                = */ true,
         /* .mmap_support          = */ !ctx->is_integrated_gpu,
         /* .fast_async_host_input = */ false,
+        /* .async_copy_in_order   = */ false,
     };
 }
 

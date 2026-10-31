@@ -190,6 +190,7 @@ llama_memory_i * llama_model_deepseek4::create_memory(const llama_memory_params 
                 params.type_v,
                 !cparams.flash_attn,
                 cparams.offload_kqv,
+                cparams.kv_offload_swa_only,
                 params.swa_full,
                 cparams.kv_unified,
                 cparams.n_ctx_seq,
