@@ -4151,6 +4151,7 @@ static void ggml_backend_cuda_device_get_props(ggml_backend_dev_t dev, ggml_back
         /* .events                = */ events,
         /* .mmap_support          = */ props->type != GGML_BACKEND_DEVICE_TYPE_IGPU,
         /* .fast_async_host_input = */ true,
+        /* .async_copy_in_order   = */ false,
     };
 }
 
