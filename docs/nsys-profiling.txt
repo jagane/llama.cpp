@@ -1,0 +1,29 @@
+cmake -B build-cuda -DGGML_CUDA=ON -DLLAMA_SERVER_NVTX=ON -DCMAKE_BUILD_TYPE=Release
+  cmake --build build-cuda -j --target llama-server
+
+  nsys profile -t cuda,nvtx,osrt --cuda-graph-trace=node -s none \
+    -c nvtx -p decode --capture-range-end=stop \
+    --gpu-metrics-devices=all -o ~/nsys/decode_%p \
+    ./build-cuda/bin/llama-server -m $MODEL ... (your usual args)
+
+  Then send your load, for example llama_load_test.py. The report is written when the window ends, and the server keeps running.
+
+  What the window covers:
+  - It starts after 16 decode steps, to skip the first steps after the prompt while CUDA graphs are being built, and lasts 64 steps.
+  - Change these with LLAMA_NVTX_DECODE_SKIP and LLAMA_NVTX_DECODE_STEPS in the server's environment.
+  - If a new prompt arrives during the window, the window closes early, so the capture never includes prompt processing.
+  - With 8 staggered clients, the window only opens once all 8 have finished their prompts and generated 16 more steps.
+  - To capture several decode phases, use --capture-range-end=repeat:3 instead of stop.
+
+  Reading the report:
+  - nsys stats --report nvtx_sum,cuda_gpu_kern_sum,cuda_gpu_mem_time_sum report.nsys-rep gives the per-step time, kernel totals and copy totals.
+  - In nsys-ui, the decode_step ranges line up each token step against the GPU kernels and copies.
+  - With --kv-offload-swa-only, look for host-to-device copies on the copy stream overlapping the kernels on the compute stream.
+
+  Two details:
+  - The labels are registered NVTX strings, which nsys requires for -p decode to match. If you add other ranges by hand, either register them too or set
+    NSYS_NVTX_PROFILER_REGISTER_ONLY=0.
+  - The 19 MB test model is at
+    /tmp/claude-1000/-home-jagane-working-ripple-llama-cpp/3b784d53-71fb-403f-85f0-5be2adbf3499/scratchpad/dl-model/stories15M-q4_0.gguf if you want to
+    try the capture there first.
+
