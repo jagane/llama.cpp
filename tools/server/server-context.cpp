@@ -6,6 +6,7 @@
 #include "server-common.h"
 #include "server-decision.h"
 #include "server-http.h"
+#include "server-nvtx.h"
 #include "server-task.h"
 #include "server-queue.h"
 #include "server-realtime.h"
@@ -1213,6 +1214,9 @@ private:
 
     // KV preemption: number of released slots, a paused request retries only after this changes
     uint64_t n_slot_release = 0;
+
+    // NVTX ranges of the decode loop for Nsight Systems, no-op unless built with LLAMA_SERVER_NVTX
+    server_nvtx nvtx;
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
@@ -3872,6 +3876,20 @@ private:
                 queue_tasks.post(std::move(task));
             }
         }
+
+        // a decode step: all busy slots are generating, no prompt is processed in this iteration
+        // the range covers the whole iteration (drafting, decode, sampling), it is closed on every exit path
+        struct nvtx_step {
+            server_context_impl & ctx;
+            nvtx_step(server_context_impl & ctx, bool is_decode) : ctx(ctx) {
+                ctx.nvtx.step_begin(is_decode, [&] { llama_synchronize(ctx.ctx_tgt); });
+            }
+            ~nvtx_step() {
+                ctx.nvtx.step_end([&] { llama_synchronize(ctx.ctx_tgt); });
+            }
+        } nvtx_step_guard(*this, std::all_of(slots.begin(), slots.end(), [](const server_slot & slot) {
+            return !slot.is_processing() || slot.state == SLOT_STATE_GENERATING;
+        }));
 
         try {
             scoped_timer t(t_pre_decode, n_pre_decode);

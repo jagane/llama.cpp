@@ -42,6 +42,21 @@ target_include_directories(${TARGET} PRIVATE ${PROJECT_SOURCE_DIR})
 target_link_libraries(${TARGET} PUBLIC llama-common mtmd ${CMAKE_THREAD_LIBS_INIT})
 target_link_libraries(${TARGET} PRIVATE vendor::hash)
 
+# NVTX ranges of the decode loop for Nsight Systems (see server-nvtx.h)
+option(LLAMA_SERVER_NVTX "llama-server: NVTX ranges of the decode loop for Nsight Systems" OFF)
+if (LLAMA_SERVER_NVTX)
+    find_package(CUDAToolkit REQUIRED)
+    if (TARGET CUDA::nvtx3)
+        target_link_libraries(${TARGET} PRIVATE CUDA::nvtx3)
+    else()
+        # NVTX3 is header-only, it loads the nsys injection library with dlopen
+        target_include_directories(${TARGET} PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+        target_link_libraries(${TARGET} PRIVATE ${CMAKE_DL_LIBS})
+    endif()
+    target_compile_definitions(${TARGET} PRIVATE LLAMA_SERVER_NVTX)
+    message(STATUS "llama-server: NVTX ranges enabled")
+endif()
+
 # llama-server-impl: server logic, reusable by app
 
 set(TARGET llama-server-impl)
