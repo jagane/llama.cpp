@@ -9,6 +9,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -113,7 +114,10 @@ llama_kv_cache::llama_kv_cache(
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {
         bool operator()(const ggml_backend_buffer_type_t & lhs, const ggml_backend_buffer_type_t & rhs) const {
-            return strcmp(ggml_backend_buft_name(lhs), ggml_backend_buft_name(rhs)) < 0;
+            const int cmp = strcmp(ggml_backend_buft_name(lhs), ggml_backend_buft_name(rhs));
+            // buffer types with the same name are distinct, e.g. the pinned host memory of each SYCL device ("SYCL_Host")
+            // the host cache of a layer must be in the pinned memory of its device, to write it from the device
+            return cmp != 0 ? cmp < 0 : std::less<ggml_backend_buffer_type_t>()(lhs, rhs);
         }
     };
     std::map<ggml_backend_buffer_type_t, ggml_context_ptr, ggml_backend_buft_comparator> ctx_map;
@@ -545,8 +549,12 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
             }
 
             // the rotation runs with q/k/v on the device, not with a file-backed cache
+            // a host layer with a staging buffer: the rotation is computed on the device of the staging buffer,
+            // a rotation matrix in the pinned host memory of the cache would move the matmul to the CPU (or another device)
+            // and add a split, with a synchronization that stops the prefetch of the KV from overlapping the compute
+            const ggml_tensor * buf_src = layer.k_stage ? layer.k_stage : cache;
             const auto buft = layer_in_file(layer.il) ? ggml_backend_dev_buffer_type(model.dev_layer(layer.il))
-                                                      : ggml_backend_buffer_get_type(cache->buffer);
+                                                      : ggml_backend_buffer_get_type(buf_src->buffer);
             auto & ctx = ctx_map[buft];
             if (!ctx) {
                 ggml_init_params params = { 2*layers.size()*ggml_tensor_overhead(), nullptr, true };
