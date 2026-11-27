@@ -3863,8 +3863,8 @@ static ggml_tensor * build_attn_iswa_impl(
         ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf));
         const bool host_ok = buf_host != nullptr &&
             ggml_backend_buffer_get_type(buf_host) == ggml_backend_dev_host_buffer_type(dev);
-        for (int i = 0; host_ok && i < ggml_backend_sched_get_n_backends(sched); ++i) {
-            ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);
+        for (int i = 0; host_ok && i < ggml_backend_sched_get_n_backends(gctx.sched); ++i) {
+            ggml_backend_t backend = ggml_backend_sched_get_backend(gctx.sched, i);
             if (ggml_backend_get_device(backend) == dev) {
                 backend_stage = backend;
                 break;
@@ -3877,7 +3877,7 @@ static ggml_tensor * build_attn_iswa_impl(
     if (store_kv && k_cur) {
         ggml_tensor * k_set = mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il);
         if (backend_stage && ggml_backend_supports_op(backend_stage, k_set)) {
-            ggml_backend_sched_set_tensor_backend(sched, k_set, backend_stage);
+            ggml_backend_sched_set_tensor_backend(gctx.sched, k_set, backend_stage);
         }
         ggml_build_forward_expand(gf, k_set);
     }
@@ -3885,7 +3885,7 @@ static ggml_tensor * build_attn_iswa_impl(
     if (store_kv && v_cur) {
         ggml_tensor * v_set = mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il);
         if (backend_stage && ggml_backend_supports_op(backend_stage, v_set)) {
-            ggml_backend_sched_set_tensor_backend(sched, v_set, backend_stage);
+            ggml_backend_sched_set_tensor_backend(gctx.sched, v_set, backend_stage);
         }
         ggml_build_forward_expand(gf, v_set);
     }
@@ -3904,12 +3904,12 @@ static ggml_tensor * build_attn_iswa_impl(
 
     if (stage) {
         // the copy starts when the previous attention on the buffer is done, and ends before the new KV is written to the buffer
-        ggml_tensor * after = kv_stage_last[k->view_src];
+        ggml_tensor * after = gctx.kv_stage_last[k->view_src];
         for (const auto & [src, dst] : mctx_cur->get_stage_copies(ctx0, il, false)) {
-            ggml_backend_sched_add_prefetch(sched, src, dst, after, k_stage_set);
+            ggml_backend_sched_add_prefetch(gctx.sched, src, dst, after, k_stage_set);
         }
         for (const auto & [src, dst] : mctx_cur->get_stage_copies(ctx0, il, true)) {
-            ggml_backend_sched_add_prefetch(sched, src, dst, after, v_stage_set);
+            ggml_backend_sched_add_prefetch(gctx.sched, src, dst, after, v_stage_set);
         }
     }
 
@@ -3918,17 +3918,17 @@ static ggml_tensor * build_attn_iswa_impl(
     gctx.cb(cur, "kqv_out", il);
 
     if (stage) {
-        kv_stage_last[k->view_src] = cur;
+        gctx.kv_stage_last[k->view_src] = cur;
 
         // after the last attention on the buffer, the copy for the first layer that uses it in the next graph can start
         // it overlaps the end of this graph, the next graph uses it if the cells are the same
         const int32_t il_first = mctx_cur->get_stage_first(il);
         if (il_first >= 0) {
             for (const auto & [src, dst] : mctx_cur->get_stage_copies(ctx0, il_first, false)) {
-                ggml_backend_sched_add_prefetch(sched, src, dst, cur, nullptr);
+                ggml_backend_sched_add_prefetch(gctx.sched, src, dst, cur, nullptr);
             }
             for (const auto & [src, dst] : mctx_cur->get_stage_copies(ctx0, il_first, true)) {
-                ggml_backend_sched_add_prefetch(sched, src, dst, cur, nullptr);
+                ggml_backend_sched_add_prefetch(gctx.sched, src, dst, cur, nullptr);
             }
         }
     }
