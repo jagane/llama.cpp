@@ -2262,7 +2262,7 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
             !ggml_backend_sched_is_host_weight(input) && split_backend->iface.cpy_tensor_async) {
             ggml_backend_synchronize(input_backend);
             if (split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {
-                return;
+                return true; // the copy reads host memory asynchronously, the caller synchronizes before it can be reused
             }
         }
         ggml_backend_synchronize(split_backend);
