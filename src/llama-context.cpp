@@ -8,6 +8,7 @@
 #include "llama-io.h"
 #include "llama-kv-cache-iswa.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid.h"
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
@@ -614,7 +615,9 @@ llama_context::llama_context(
     }
 
     // the graph also reads this flag, so reset it when the memory does not use it
-    if (cparams.kv_offload_swa_only && !dynamic_cast<llama_kv_cache_iswa *>(memory.get()) && !dynamic_cast<llama_memory_hybrid_iswa *>(memory.get())) {
+    // with the plain hybrid memory (recurrent + attention layers without SWA) all the attention KV is in host memory
+    if (cparams.kv_offload_swa_only && !dynamic_cast<llama_kv_cache_iswa *>(memory.get()) && !dynamic_cast<llama_memory_hybrid_iswa *>(memory.get()) &&
+        !dynamic_cast<llama_memory_hybrid *>(memory.get())) {
         LLAMA_LOG_WARN("%s: kv_offload_swa_only is not supported by the memory of this model, ignoring\n", __func__);
         cparams.kv_offload_swa_only = false;
     }

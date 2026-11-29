@@ -32,7 +32,8 @@ llama_memory_hybrid::llama_memory_hybrid(
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
                const char * attn_mmap_dir,
-    const layer_filter_cb & filter_attn_mmap) :
+    const layer_filter_cb & filter_attn_mmap,
+                     bool   attn_host) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
         model,
@@ -41,7 +42,7 @@ llama_memory_hybrid::llama_memory_hybrid(
         type_k,
         type_v,
         v_trans,
-        offload,
+        offload && !attn_host,
         unified,
         kv_size,
         n_seq_max,
@@ -54,9 +55,10 @@ llama_memory_hybrid::llama_memory_hybrid(
         nullptr,
         nullptr,
         "",
-        false,
-        attn_mmap_dir,
-        filter_attn_mmap
+        /* is_indexer  */ false,
+        /* mmap_dir    */ attn_mmap_dir,
+        /* filter_mmap */ filter_attn_mmap,
+        /* host_pinned */ offload && attn_host
     )),
     mem_recr(new llama_memory_recurrent(
         model,

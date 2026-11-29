@@ -192,6 +192,22 @@ llama_kv_cache::llama_kv_cache(
 
     std::map<ggml_backend_dev_t, stage_bufs> stages;
 
+    // host layers that stay resident on their device (LLAMA_KVOS_RESIDENT = count), spread evenly over the layers
+    // each of them takes its KV off the PCIe link at every step, for the VRAM of its whole KV
+    uint32_t n_kv_layers = 0;
+    for (uint32_t il = 0; il < n_layer; il++) {
+        n_kv_layers += hparams.has_kv(il) && (!filter || filter(il)) ? 1 : 0;
+    }
+    uint32_t n_resident = 0;
+    if (host_pinned) {
+        const char * env = getenv("LLAMA_KVOS_RESIDENT");
+        n_resident = env ? (uint32_t) std::min<long>(std::max<long>(atol(env), 0), n_kv_layers) : 0;
+        if (n_resident > 0) {
+            LLAMA_LOG_INFO("%s: %u of the %u host layers stay on their device (LLAMA_KVOS_RESIDENT)\n", __func__, n_resident, n_kv_layers);
+        }
+    }
+    uint32_t i_kv_layer = 0;
+
     for (uint32_t il = 0; il < n_layer; il++) {
         if (!hparams.has_kv(il)) {
             LLAMA_LOG_DEBUG("%s: layer %3d: does not have KV cache\n", __func__, il);
@@ -202,6 +218,10 @@ llama_kv_cache::llama_kv_cache(
             LLAMA_LOG_DEBUG("%s: layer %3d: filtered\n", __func__, il);
             continue;
         }
+
+        // the j-th KV layer is resident if it starts a new share of the n_resident layers
+        const uint32_t j = i_kv_layer++;
+        const bool resident = n_resident > 0 && (uint64_t) (j + 1) * n_resident / n_kv_layers > (uint64_t) j * n_resident / n_kv_layers;
 
         if (share && other) {
             const int32_t il_share = share(il);
@@ -243,7 +263,7 @@ llama_kv_cache::llama_kv_cache(
 
         ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
 
-        if (offload) {
+        if (offload || resident) {
             auto * dev = model.dev_layer(il);
             buft = ggml_backend_dev_buffer_type(dev);
 
@@ -305,7 +325,7 @@ llama_kv_cache::llama_kv_cache(
         // the attention of a host layer reads a copy of its KV in a staging buffer on the device, this needs FA (no transposed V)
         auto * dev = model.dev_layer(il);
         // KV types with separate scale tensors are not staged: the staging copies do not carry the scales
-        if (host_pinned && !in_file && !v_trans && has_v && !ggml_needs_scale(type_k) && !ggml_needs_scale(type_v) &&
+        if (host_pinned && !in_file && !resident && !v_trans && has_v && !ggml_needs_scale(type_k) && !ggml_needs_scale(type_v) &&
             ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
             auto & dev_stages = stages[dev];
 
