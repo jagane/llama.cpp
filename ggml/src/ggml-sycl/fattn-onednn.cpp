@@ -90,7 +90,12 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
     // Optional KV-length ceiling (GGML_SYCL_FA_ONEDNN_MAX_KV, 0 = unlimited). Escape hatch:
     // very long sequences make the fused SDPA slow enough to risk the xe driver watchdog on
     // some stacks; past the cap we fall back to the native FA kernel instead.
-    if (g_ggml_sycl_fa_onednn_max_kv > 0 && K->ne[1] > g_ggml_sycl_fa_onednn_max_kv) {
+    // Like the other shape limits it is not applied to the worst-case scratch estimate
+    // (use_shape_limit = false): the graph is reserved at the full KV length, past the cap, and
+    // the shorter KV of the actual ubatches picks oneDNN. Its staging would then not fit, and
+    // the reallocation, sized for the current KV length, repeats on every following ubatch,
+    // each time synchronizing all devices.
+    if (use_shape_limit && g_ggml_sycl_fa_onednn_max_kv > 0 && K->ne[1] > g_ggml_sycl_fa_onednn_max_kv) {
         return false;
     }
     // gate for the following cases
@@ -98,7 +103,9 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
     // 2. types other than f16 need different logical_tensor declaration
     // 3. the mask must be shape [1, 1, q, seq]
     // 4. sinks: excludes attention sink (Xiao et al., 2024) that can't be modeled by oneDNN graph
-    if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->ne[3] != 1)) {
+    // The worst-case scratch estimate (use_shape_limit = false) skips 3.: the graph is reserved with
+    // a stream per sequence (non-unified KV), and a ubatch of a single sequence has one stream.
+    if (mask && (mask->type != GGML_TYPE_F16 || (use_shape_limit && (mask->ne[2] != 1 || mask->ne[3] != 1)))) {
         return false;
     }
     if (sinks) {
@@ -112,7 +119,8 @@ bool ggml_sycl_flash_attn_ext_onednn_supported(const ggml_tensor * dst, bool use
     }
     // K and V must share head_dim: the SDPA graph uses a single `d` for both.
     const int64_t d = K->ne[0];
-    if (V->ne[0] != d || Q->ne[3] != 1) {
+    // one stream (Q->ne[3]), except for the worst-case scratch estimate, see the mask above
+    if (V->ne[0] != d || (use_shape_limit && Q->ne[3] != 1)) {
         return false;
     }
     // GQA must divide evenly.
@@ -426,9 +434,13 @@ void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tenso
     // Single device needs no sync: the dnnl stream wraps this same in-order queue, so the SDPA
     // serializes with the staging kernels before it and the permute/pool reuse after it. The
     // garbage output formerly blamed on the missing sync here was the scale use-after-return
-    // fixed above. Keep the conservative wait for multi-GPU, where other devices' streams can
-    // race the pool:
-    if (ggml_sycl_info().device_count > 1) {
+    // fixed above. The same holds with several GPUs: the dnnl stream wraps this device's queue and
+    // the pool belongs to this device. A host wait here blocks the thread that submits the graphs
+    // once per attention layer whenever several GPUs are visible, even if only one is used: the
+    // devices of -sm layer then never compute at the same time, and a single device runs dry
+    // between layers. GGML_SYCL_FA_ONEDNN_SYNC=1 restores the former wait.
+    static const bool sync_multi = ggml_sycl_get_env("GGML_SYCL_FA_ONEDNN_SYNC", 0) != 0;
+    if (sync_multi && ggml_sycl_info().device_count > 1) {
         stream->wait_and_throw();
     }
 }
