@@ -7760,8 +7760,20 @@ try
         *sycl_event = *sycl_ctx->own_queue_last;
         return;
     }
-    // Record the current state of the queue
-    SYCL_CHECK(CHECK_TRY_ERROR(*sycl_event = stream->ext_oneapi_submit_barrier(sycl_ctx->own_queue_deps)));
+    // Record the current state of the queue: the event completes after all the work submitted to it so far.
+    // ext_oneapi_submit_barrier(wait_list) waits only for the events of the list, not for the earlier work of the
+    // queue, so with an empty list (always the case on a compute queue) the event would not order anything, and
+    // a copy queue waiting for it could overwrite a staging buffer that a kernel still reads.
+    if (sycl_ctx->own_queue_deps.empty()) {
+        SYCL_CHECK(CHECK_TRY_ERROR(*sycl_event = stream->ext_oneapi_submit_barrier()));
+    } else {
+        // pending waits of the copy queue: the barrier waits for them and for the last copy (the queue is in-order)
+        std::vector<sycl::event> deps = sycl_ctx->own_queue_deps;
+        if (sycl_ctx->own_queue_last) {
+            deps.push_back(*sycl_ctx->own_queue_last);
+        }
+        SYCL_CHECK(CHECK_TRY_ERROR(*sycl_event = stream->ext_oneapi_submit_barrier(deps)));
+    }
     sycl_ctx->own_queue_deps.clear();
     if (sycl_ctx->compute_trace_file) {
         sycl_ctx->compute_trace.emplace_back('r', *sycl_event);
