@@ -40,7 +40,9 @@ public:
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
-    const layer_filter_cb & filter_recr = nullptr);
+    const layer_filter_cb & filter_recr = nullptr,
+                            /* the attention KV in host memory, copied to device staging buffers (--kv-offload-swa-only) */
+                     bool   attn_host   = false);
 
     ~llama_memory_hybrid() = default;
 

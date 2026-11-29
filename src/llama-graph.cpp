@@ -3507,6 +3507,127 @@ static void build_attn_scale_kv_inputs(
     }
 }
 
+// --kv-offload-swa-only: the KV of a host layer is copied to a staging buffer on the device, and the new KV is written to both
+struct llm_kv_stage {
+    bool          stage       = false;
+    ggml_tensor * k_stage_set = nullptr;
+    ggml_tensor * v_stage_set = nullptr;
+};
+
+// store the new KV of layer il, to the host cache and, for a staged layer, to its staging buffer
+// can_stage: the layer reads the cache (a layer that reuses the KV of another layer reads the host cache)
+static llm_kv_stage build_kv_store(
+        const llm_graph_context & gctx,
+        const llama_kv_cache_context * mctx_cur,
+        ggml_tensor * k_cur,
+        ggml_tensor * v_cur,
+        ggml_tensor * k_idxs,
+        ggml_tensor * v_idxs,
+                int   il,
+               bool   store_kv,
+               bool   can_stage) {
+    ggml_context * ctx0 = gctx.ctx0;
+    ggml_cgraph  * gf   = gctx.gf;
+
+    llm_kv_stage st;
+    st.stage = can_stage && store_kv && k_cur && v_cur && gctx.cparams.flash_attn && mctx_cur->is_staged(il);
+
+    // the backend of the device of the staging buffer
+    // it also writes the new KV to the host cache, in pinned memory, so that the host does not wait for the GPU in the middle of the graph:
+    // a read of the GPU by the host waits behind the copies of the copy queue, which then idles until the host starts the next copy
+    // the host cache must be in the pinned memory of the same device, and the backend must support the write (checked below)
+    ggml_backend_t backend_stage = nullptr;
+    if (st.stage) {
+        ggml_tensor * k_stage = mctx_cur->get_k(ctx0, il, true);
+        ggml_tensor * k_host  = mctx_cur->get_k(ctx0, il);
+        ggml_backend_buffer_t buf      = k_stage->view_src ? k_stage->view_src->buffer : k_stage->buffer;
+        ggml_backend_buffer_t buf_host = k_host->view_src  ? k_host->view_src->buffer  : k_host->buffer;
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf));
+        const bool host_ok = buf_host != nullptr &&
+            ggml_backend_buffer_get_type(buf_host) == ggml_backend_dev_host_buffer_type(dev);
+        for (int i = 0; host_ok && i < ggml_backend_sched_get_n_backends(gctx.sched); ++i) {
+            ggml_backend_t backend = ggml_backend_sched_get_backend(gctx.sched, i);
+            if (ggml_backend_get_device(backend) == dev) {
+                backend_stage = backend;
+                break;
+            }
+        }
+    }
+
+    // the writes to the host cache are added before the writes to the staging buffer
+    if (store_kv && k_cur) {
+        ggml_tensor * k_set = mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il);
+        if (backend_stage && ggml_backend_supports_op(backend_stage, k_set)) {
+            ggml_backend_sched_set_tensor_backend(gctx.sched, k_set, backend_stage);
+        }
+        ggml_build_forward_expand(gf, k_set);
+    }
+
+    if (store_kv && v_cur) {
+        ggml_tensor * v_set = mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il);
+        if (backend_stage && ggml_backend_supports_op(backend_stage, v_set)) {
+            ggml_backend_sched_set_tensor_backend(gctx.sched, v_set, backend_stage);
+        }
+        ggml_build_forward_expand(gf, v_set);
+    }
+
+    if (st.stage) {
+        st.k_stage_set = mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il, true);
+        st.v_stage_set = mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il, true);
+
+        ggml_build_forward_expand(gf, st.k_stage_set);
+        ggml_build_forward_expand(gf, st.v_stage_set);
+    }
+
+    return st;
+}
+
+// before the attention of a staged layer (k: its staging buffer view): the copy of its KV to the staging buffer
+static void build_kv_stage_prefetch(
+        const llm_graph_context & gctx,
+        const llama_kv_cache_context * mctx_cur,
+                int   il,
+        ggml_tensor * k,
+        const llm_kv_stage & st) {
+    if (!st.stage) {
+        return;
+    }
+    // the copy starts when the previous attention on the buffer is done, and ends before the new KV is written to the buffer
+    ggml_tensor * after = gctx.kv_stage_last[k->view_src];
+    for (const auto & [src, dst] : mctx_cur->get_stage_copies(gctx.ctx0, il, false)) {
+        ggml_backend_sched_add_prefetch(gctx.sched, src, dst, after, st.k_stage_set);
+    }
+    for (const auto & [src, dst] : mctx_cur->get_stage_copies(gctx.ctx0, il, true)) {
+        ggml_backend_sched_add_prefetch(gctx.sched, src, dst, after, st.v_stage_set);
+    }
+}
+
+// after the attention of a staged layer (cur: its output)
+static void build_kv_stage_done(
+        const llm_graph_context & gctx,
+        const llama_kv_cache_context * mctx_cur,
+                int   il,
+        ggml_tensor * k,
+        ggml_tensor * cur,
+        const llm_kv_stage & st) {
+    if (!st.stage) {
+        return;
+    }
+    gctx.kv_stage_last[k->view_src] = cur;
+
+    // after the last attention on the buffer, the copy for the first layer that uses it in the next graph can start
+    // it overlaps the end of this graph, the next graph uses it if the cells are the same
+    const int32_t il_first = mctx_cur->get_stage_first(il);
+    if (il_first >= 0) {
+        for (const auto & [src, dst] : mctx_cur->get_stage_copies(gctx.ctx0, il_first, false)) {
+            ggml_backend_sched_add_prefetch(gctx.sched, src, dst, cur, nullptr);
+        }
+        for (const auto & [src, dst] : mctx_cur->get_stage_copies(gctx.ctx0, il_first, true)) {
+            ggml_backend_sched_add_prefetch(gctx.sched, src, dst, cur, nullptr);
+        }
+    }
+}
+
 ggml_tensor * llm_graph_context::build_attn(
         llm_graph_input_attn_kv * inp,
         ggml_tensor * wo,
@@ -3545,30 +3666,30 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * k;
     ggml_tensor * v;
 
+    llm_kv_stage st;
+
     if (cparams.training) {
         GGML_ASSERT(mctx_cur->get_n_kv() == n_tokens);
 
         k = k_cur;
         v = v_cur;
     } else {
-        {
-            const auto & k_idxs = inp->get_k_idxs();
-            const auto & v_idxs = inp->get_v_idxs();
+        st = build_kv_store(*this, mctx_cur, k_cur, v_cur, inp->get_k_idxs(), inp->get_v_idxs(), il, true, true);
 
-            ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
-            ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
-        }
-
-        k = mctx_cur->get_k(ctx0, il);
-        v = mctx_cur->get_v(ctx0, il);
+        k = mctx_cur->get_k(ctx0, il, st.stage);
+        v = mctx_cur->get_v(ctx0, il, st.stage);
     }
 
     const auto & kq_mask = inp->self_attn_mask.raw;
     const auto & kv_rows = inp->self_attn_mask.rows;
 
+    build_kv_stage_prefetch(*this, mctx_cur, il, k, st);
+
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
     cb(cur, "kqv_out", il);
+
+    build_kv_stage_done(*this, mctx_cur, il, k, cur, st);
 
     if (inp->self_v_rot[il]) {
         cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);
@@ -3840,98 +3961,23 @@ static ggml_tensor * build_attn_iswa_impl(
 
     const bool store_kv = !use_kv_cur || hparams.n_layer_kv_from_start >= 0;
 
-    // the KV of a host layer is copied to a staging buffer on the device, and the new KV is written to both
-    // a layer that reuses the KV of another layer reads the host cache
-    const bool stage = !use_kv_cur && store_kv && k_cur && v_cur && cparams.flash_attn && mctx_cur->is_staged(il);
-
-    ggml_tensor * k_stage_set = nullptr;
-    ggml_tensor * v_stage_set = nullptr;
-
     const auto & k_idxs = is_swa ? inp->get_k_idxs_swa() : inp->get_k_idxs();
     const auto & v_idxs = is_swa ? inp->get_v_idxs_swa() : inp->get_v_idxs();
 
-    // the backend of the device of the staging buffer
-    // it also writes the new KV to the host cache, in pinned memory, so that the host does not wait for the GPU in the middle of the graph:
-    // a read of the GPU by the host waits behind the copies of the copy queue, which then idles until the host starts the next copy
-    // the host cache must be in the pinned memory of the same device, and the backend must support the write (checked below)
-    ggml_backend_t backend_stage = nullptr;
-    if (stage) {
-        ggml_tensor * k_stage = mctx_cur->get_k(ctx0, il, true);
-        ggml_tensor * k_host  = mctx_cur->get_k(ctx0, il);
-        ggml_backend_buffer_t buf      = k_stage->view_src ? k_stage->view_src->buffer : k_stage->buffer;
-        ggml_backend_buffer_t buf_host = k_host->view_src  ? k_host->view_src->buffer  : k_host->buffer;
-        ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buf));
-        const bool host_ok = buf_host != nullptr &&
-            ggml_backend_buffer_get_type(buf_host) == ggml_backend_dev_host_buffer_type(dev);
-        for (int i = 0; host_ok && i < ggml_backend_sched_get_n_backends(gctx.sched); ++i) {
-            ggml_backend_t backend = ggml_backend_sched_get_backend(gctx.sched, i);
-            if (ggml_backend_get_device(backend) == dev) {
-                backend_stage = backend;
-                break;
-            }
-        }
-    }
-
-    // optionally store to KV cache
-    // the writes to the host cache are added before the writes to the staging buffer
-    if (store_kv && k_cur) {
-        ggml_tensor * k_set = mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il);
-        if (backend_stage && ggml_backend_supports_op(backend_stage, k_set)) {
-            ggml_backend_sched_set_tensor_backend(gctx.sched, k_set, backend_stage);
-        }
-        ggml_build_forward_expand(gf, k_set);
-    }
-
-    if (store_kv && v_cur) {
-        ggml_tensor * v_set = mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il);
-        if (backend_stage && ggml_backend_supports_op(backend_stage, v_set)) {
-            ggml_backend_sched_set_tensor_backend(gctx.sched, v_set, backend_stage);
-        }
-        ggml_build_forward_expand(gf, v_set);
-    }
-
-    if (stage) {
-        k_stage_set = mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il, true);
-        v_stage_set = mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il, true);
-
-        ggml_build_forward_expand(gf, k_stage_set);
-        ggml_build_forward_expand(gf, v_stage_set);
-    }
+    // optionally store to KV cache, and to the staging buffer of a host layer
+    const llm_kv_stage st = build_kv_store(gctx, mctx_cur, k_cur, v_cur, k_idxs, v_idxs, il, store_kv, !use_kv_cur);
 
     ggml_tensor * q = q_cur;
-    ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il, stage);
-    ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il, stage);
+    ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il, st.stage);
+    ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il, st.stage);
 
-    if (stage) {
-        // the copy starts when the previous attention on the buffer is done, and ends before the new KV is written to the buffer
-        ggml_tensor * after = gctx.kv_stage_last[k->view_src];
-        for (const auto & [src, dst] : mctx_cur->get_stage_copies(ctx0, il, false)) {
-            ggml_backend_sched_add_prefetch(gctx.sched, src, dst, after, k_stage_set);
-        }
-        for (const auto & [src, dst] : mctx_cur->get_stage_copies(ctx0, il, true)) {
-            ggml_backend_sched_add_prefetch(gctx.sched, src, dst, after, v_stage_set);
-        }
-    }
+    build_kv_stage_prefetch(gctx, mctx_cur, il, k, st);
 
     ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
     gctx.cb(cur, "kqv_out", il);
 
-    if (stage) {
-        gctx.kv_stage_last[k->view_src] = cur;
-
-        // after the last attention on the buffer, the copy for the first layer that uses it in the next graph can start
-        // it overlaps the end of this graph, the next graph uses it if the cells are the same
-        const int32_t il_first = mctx_cur->get_stage_first(il);
-        if (il_first >= 0) {
-            for (const auto & [src, dst] : mctx_cur->get_stage_copies(ctx0, il_first, false)) {
-                ggml_backend_sched_add_prefetch(gctx.sched, src, dst, cur, nullptr);
-            }
-            for (const auto & [src, dst] : mctx_cur->get_stage_copies(ctx0, il_first, true)) {
-                ggml_backend_sched_add_prefetch(gctx.sched, src, dst, cur, nullptr);
-            }
-        }
-    }
+    build_kv_stage_done(gctx, mctx_cur, il, k, cur, st);
 
     if (v_rot) {
         cur = llama_mul_mat_hadamard(ctx0, cur, v_rot);
