@@ -464,7 +464,9 @@ ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst) {
 
     const int64_t d = K->ne[0];
     const int64_t H = Q->ne[2];
-    const int64_t q = Q->ne[1];
+    // all the tokens of the ubatch: the graph is reserved with a stream per sequence (non-unified KV, Q->ne[3]),
+    // a ubatch of a single sequence has them in one stream, which oneDNN supports
+    const int64_t q = Q->ne[1] * Q->ne[3];
 
     // calculate the worst-case memory consumption across all kernels
     const bool onednn_supported = ggml_sycl_flash_attn_ext_onednn_supported(dst, /* use_shape_limit */ false);

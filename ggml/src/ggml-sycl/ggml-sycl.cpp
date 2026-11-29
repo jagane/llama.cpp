@@ -6729,6 +6729,60 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
+// Asynchronous copy between the memory of two devices, for the split inputs of -sm layer.
+// It is staged in pinned host memory: a D2H copy on the source queue (after the work that produces src, and before the
+// next work of the source device can overwrite it), then an H2D copy on the destination queue (after its earlier work,
+// which may still read the previous contents of dst).
+// This Level Zero stack aborts when a command of one device waits for an event of another device (no peer access between
+// the B60s), so the destination queue waits through a host_task: the runtime waits for the D2H copy on its own thread,
+// and the thread that submits the graphs never blocks. A ring of staging slots per device pair keeps several copies in
+// flight; a slot is refilled only after its previous H2D copy is done (a host wait, normally already complete).
+static bool ggml_sycl_cpy_device_async(sycl::queue & q_src, int dev_src, sycl::queue & q_dst, int dev_dst,
+                                       void * dst, const void * src, size_t size) {
+    if (q_src.get_context() != q_dst.get_context()) {
+        return false;  // USM pointers are only shared within one context
+    }
+
+    constexpr int n_slots = 8;
+    struct staging {
+        void *      ptr [n_slots] = {};
+        size_t      size[n_slots] = {};
+        sycl::event last[n_slots];  // the H2D copy that last read the slot (a default event is complete)
+        int         next = 0;
+        bool        logged = false;
+        std::mutex  mutex;          // several contexts may copy between the same devices
+    };
+    static staging stagings[GGML_SYCL_MAX_DEVICES][GGML_SYCL_MAX_DEVICES];
+    staging & st = stagings[dev_src][dev_dst];
+    std::lock_guard<std::mutex> lock(st.mutex);
+
+    if (!st.logged) {
+        st.logged = true;
+        GGML_LOG_INFO("%s: SYCL%d -> SYCL%d: async host-staged copies\n", __func__, dev_src, dev_dst);
+    }
+
+    const int s = st.next;
+    st.next = (s + 1) % n_slots;
+    st.last[s].wait();
+    if (st.size[s] < size) {
+        if (st.ptr[s]) {
+            sycl::free(st.ptr[s], q_src.get_context());
+        }
+        st.ptr[s]  = sycl::malloc_host(size, q_src.get_context());
+        st.size[s] = st.ptr[s] ? size : 0;
+        if (!st.ptr[s]) {
+            return false;
+        }
+    }
+    const sycl::event ev_d2h = q_src.memcpy(st.ptr[s], src, size);
+    q_dst.submit([&](sycl::handler & cgh) {
+        cgh.depends_on(ev_d2h);
+        cgh.host_task([]() {});
+    });
+    st.last[s] = q_dst.memcpy(dst, st.ptr[s], size);
+    return true;
+}
+
 static bool ggml_backend_sycl_cpy_tensor_async(ggml_backend_t backend_src,
                                                ggml_backend_t backend_dst,
                                                const ggml_tensor *src,
@@ -6739,6 +6793,20 @@ static bool ggml_backend_sycl_cpy_tensor_async(ggml_backend_t backend_src,
     ggml_backend_buffer_t buf_dst = dst->view_src ? dst->view_src->buffer : dst->buffer;
 
     const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
+
+    // device -> another device (the split inputs of -sm layer): without this the scheduler waits on the host for the
+    // source device before a blocking copy, and the next ubatch of the source device cannot be queued while the
+    // destination device computes the current one.
+    if (ggml_backend_is_sycl(backend_src) && buf_src != nullptr && buf_dst != nullptr &&
+        ggml_backend_buffer_is_sycl(buf_src) && ggml_backend_buffer_is_sycl(buf_dst)) {
+        ggml_backend_sycl_context * src_ctx = (ggml_backend_sycl_context *) backend_src->context;
+        const int dev_src = ((ggml_backend_sycl_buffer_context *) buf_src->context)->device;
+        const int dev_dst = ((ggml_backend_sycl_buffer_context *) buf_dst->context)->device;
+        if (dev_src == src_ctx->device && dev_dst == sycl_ctx->device && dev_src != dev_dst && !src_ctx->own_queue && !sycl_ctx->own_queue) {
+            return ggml_sycl_cpy_device_async(*src_ctx->stream(src_ctx->device, 0), dev_src, *stream, dev_dst,
+                                              dst->data, src->data, ggml_nbytes(src));
+        }
+    }
 
     // only host -> device from pinned memory usable by this queue, a copy from pageable memory is not async
     // the pinned memory of another device is fine when the devices share the context
