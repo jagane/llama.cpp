@@ -753,6 +753,12 @@ llama_ubatch llama_batch_allocr::split_equal(uint32_t n_ubatch, bool sequential,
             add = add && (cur_seq_set.empty() || batch.seq_id[i][0] == last_seq_id + 1);
         }
 
+        // the sequences of a step go into several ubatches: they pipeline over the devices of -sm layer, and the
+        // worst-case graph only spans that many streams
+        if (add && n_seq_ubatch_max > 0 && cur_seq_set.size() >= n_seq_ubatch_max) {
+            break;
+        }
+
         if (add) {
             cur_seq_set.push_back(seq_set[i]);
 

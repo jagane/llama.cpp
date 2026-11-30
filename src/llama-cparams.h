@@ -53,6 +53,7 @@ struct llama_cparams {
     bool kv_unified;
     bool kv_quantized;       // quantized K or V cache: the cache may rotate Q/K/V and the attention output
     bool kv_offload_swa_only;
+    uint32_t n_seq_ubatch;     // max sequences per ubatch (0: n_seq_max), LLAMA_UBATCH_MAX_SEQS
     bool pipeline_parallel;
     bool training;           // set by llama_opt_init()
     bool moe_random_routing; // benchmark only: random expert ids in the MoE GEMMs

@@ -3253,7 +3253,14 @@ llama_kv_cache_context::llama_kv_cache_context(
     // worst case for graph reservation, only a unified cache splits into per-sequence lists
     n_kv_rows = kv->get_n_stream() == 1 ? n_kv : 0;
 
-    const uint32_t n_stream = kv->get_n_stream();
+    // the worst-case ubatch spans at most LLAMA_UBATCH_MAX_SEQS streams (see llama_context)
+    uint32_t n_stream = kv->get_n_stream();
+    if (const char * env = getenv("LLAMA_UBATCH_MAX_SEQS")) {
+        const int cap = atoi(env);
+        if (cap > 0) {
+            n_stream = std::min(n_stream, (uint32_t) cap);
+        }
+    }
 
     // create a dummy slot info - the actual data is irrelevant. we just need to build the graph
     sinfos.resize(1);

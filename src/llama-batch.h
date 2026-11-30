@@ -214,6 +214,9 @@ public:
     // n_keep_tail = minimum trailing tokens of a seq that must land in the same ubatch
     llama_ubatch split_equal(uint32_t n_ubatch, bool sequential, uint32_t n_keep_tail);
 
+    // at most this many sequence sets per split_equal ubatch (0: no limit), LLAMA_UBATCH_MAX_SEQS
+    uint32_t n_seq_ubatch_max = 0;
+
     // sequence-set-wise split - each ubatch contains a single sequence-set
     // TODO: extend to support multiple _full_ sequences in the ubatch
     llama_ubatch split_seq(uint32_t n_ubatch);
