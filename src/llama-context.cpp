@@ -443,6 +443,18 @@ llama_context::llama_context(
     }
 
     cparams.kv_offload_swa_only = params.kv_offload_swa_only;
+
+    // LLAMA_UBATCH_MAX_SEQS: at most this many sequences per ubatch. The ubatches of a step then pipeline over the
+    // devices of -sm layer, and the worst-case graph (KV mask, FA scratch over all the streams) is reserved for
+    // that many streams instead of n_seq_max: with many long sequences the FA scratch alone is GBs per device.
+    {
+        const char * env = getenv("LLAMA_UBATCH_MAX_SEQS");
+        cparams.n_seq_ubatch = env ? (uint32_t) std::max(0, atoi(env)) : 0;
+        balloc->n_seq_ubatch_max = cparams.n_seq_ubatch;
+        if (cparams.n_seq_ubatch > 0) {
+            LLAMA_LOG_INFO("%s: at most %u sequences per ubatch (LLAMA_UBATCH_MAX_SEQS)\n", __func__, cparams.n_seq_ubatch);
+        }
+    }
     if (cparams.kv_offload_swa_only && !cparams.offload_kqv) {
         LLAMA_LOG_WARN("%s: kv_offload_swa_only has no effect without offload_kqv, ignoring\n", __func__);
         cparams.kv_offload_swa_only = false;
@@ -1096,7 +1108,7 @@ void llama_context::sched_reserve() {
 
     const int64_t t_start_us = ggml_time_us();
 
-    const uint32_t n_seqs = cparams.n_seq_max;
+    const uint32_t n_seqs = cparams.n_seq_ubatch > 0 ? std::min(cparams.n_seq_ubatch, cparams.n_seq_max) : cparams.n_seq_max;
     const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
 
     const size_t max_nodes = this->graph_max_nodes();
@@ -1424,7 +1436,7 @@ bool llama_context::memory_update(bool optimize) {
             throw std::runtime_error("failed to initialize memory context");
         }
 
-        const uint32_t n_seqs = cparams.n_seq_max;
+        const uint32_t n_seqs = cparams.n_seq_ubatch > 0 ? std::min(cparams.n_seq_ubatch, cparams.n_seq_max) : cparams.n_seq_max;
         const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
 
         const uint32_t n_outputs_max = std::min(n_tokens, cparams.n_outputs_max);
