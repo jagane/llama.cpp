@@ -5250,6 +5250,75 @@ static bool can_use_mul_mat_q(const ggml_tensor * src0, const ggml_tensor * src1
     return src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
 }
 
+// Many small matrix products in one launch: a batched mul_mat whose rows are short (ne00 small) and whose batch is
+// large, e.g. a depthwise convolution written as im2col + mul_mat (qwen4exp PLE: k=4, 8192 batches). The generic
+// path runs one library GEMM per batch, so its cost is the launches. One work item computes one dst element;
+// src0 is broadcast over dims 2 and 3 as in ggml_mul_mat, and both sources may be strided.
+static constexpr int64_t SYCL_MUL_MAT_SMALL_K_MAX_K     = 64;
+static constexpr int64_t SYCL_MUL_MAT_SMALL_K_MIN_BATCH = 64;
+
+static bool ggml_sycl_mul_mat_small_k_ok(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    const bool type_ok = src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16
+#ifdef GGML_SYCL_HAS_BF16
+                         || src0->type == GGML_TYPE_BF16
+#endif
+        ;
+    return dst->op == GGML_OP_MUL_MAT && type_ok && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+           !ggml_backend_buffer_is_sycl_split(src0->buffer) && src0->ne[0] <= SYCL_MUL_MAT_SMALL_K_MAX_K &&
+           src1->ne[2] * src1->ne[3] >= SYCL_MUL_MAT_SMALL_K_MIN_BATCH && ggml_is_contiguous(dst) &&
+           src1->ne[2] % src0->ne[2] == 0 && src1->ne[3] % src0->ne[3] == 0;
+}
+
+template <typename src0_t>
+static void ggml_sycl_mul_mat_small_k_impl(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+                                           const queue_ptr & stream) {
+    const char * x = (const char *) src0->data;
+    const char * y = (const char *) src1->data;
+    float *      d = (float *) dst->data;
+
+    const int64_t k   = src0->ne[0];
+    const int64_t ne0 = dst->ne[0], ne1 = dst->ne[1], ne2 = dst->ne[2], ne3 = dst->ne[3];
+    const int64_t r2 = src1->ne[2] / src0->ne[2], r3 = src1->ne[3] / src0->ne[3];
+    const size_t nb00 = src0->nb[0], nb01 = src0->nb[1], nb02 = src0->nb[2], nb03 = src0->nb[3];
+    const size_t nb10 = src1->nb[0], nb11 = src1->nb[1], nb12 = src1->nb[2], nb13 = src1->nb[3];
+
+    const int64_t n_out = ne0 * ne1 * ne2 * ne3;
+    const int64_t wg    = 256;
+    stream->parallel_for(sycl::nd_range<1>(sycl::range<1>(GGML_PAD(n_out, wg)), sycl::range<1>(wg)),
+                         [=](sycl::nd_item<1> it) {
+        const int64_t idx = it.get_global_id(0);
+        if (idx >= n_out) {
+            return;
+        }
+        const int64_t i0 = idx % ne0;
+        const int64_t i1 = (idx / ne0) % ne1;
+        const int64_t i2 = (idx / (ne0 * ne1)) % ne2;
+        const int64_t i3 = idx / (ne0 * ne1 * ne2);
+
+        const char * xr = x + i0 * nb01 + (i2 / r2) * nb02 + (i3 / r3) * nb03;
+        const char * yr = y + i1 * nb11 + i2 * nb12 + i3 * nb13;
+        float acc = 0.0f;
+        for (int64_t j = 0; j < k; ++j) {
+            acc += (float) *(const src0_t *) (xr + j * nb00) * *(const float *) (yr + j * nb10);
+        }
+        d[idx] = acc;
+    });
+}
+
+static void ggml_sycl_mul_mat_small_k(ggml_backend_sycl_context & ctx, const ggml_tensor * src0,
+                                      const ggml_tensor * src1, ggml_tensor * dst) {
+    scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2, " : small k, many batches");
+    const queue_ptr stream = ctx.stream();
+    switch (src0->type) {
+        case GGML_TYPE_F32:  ggml_sycl_mul_mat_small_k_impl<float>(src0, src1, dst, stream); break;
+        case GGML_TYPE_F16:  ggml_sycl_mul_mat_small_k_impl<sycl::half>(src0, src1, dst, stream); break;
+#ifdef GGML_SYCL_HAS_BF16
+        case GGML_TYPE_BF16: ggml_sycl_mul_mat_small_k_impl<sycl::ext::oneapi::bfloat16>(src0, src1, dst, stream); break;
+#endif
+        default: GGML_ABORT("unsupported type");
+    }
+}
+
 static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
 
@@ -5261,6 +5330,11 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
     // asserts GGML_OP_MUL_MAT for the same reason.
     if (dst->op == GGML_OP_MUL_MAT && ggml_get_op_params_i32(dst, 1) == GGML_HINT_SRC0_IS_HADAMARD &&
         ggml_sycl_op_fwht(ctx, src1, dst)) {
+        return;
+    }
+
+    if (ggml_sycl_mul_mat_small_k_ok(src0, src1, dst)) {
+        ggml_sycl_mul_mat_small_k(ctx, src0, src1, dst);
         return;
     }
 
