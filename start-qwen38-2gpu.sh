@@ -1,93 +1,113 @@
 #!/bin/bash
-# Qwen3.8-27B at Q8_0 on TWO Arc Pro B60s, up to the native 256K (262144) tokens per request, dense-attention KV in
-# host RAM (--kv-offload-swa-only) with as many dense layers as fit kept on the GPUs. 2-GPU sibling of
-# start-qwen38-1gpu.sh; fork build in build-rebased/ (branch dense-attn-kv-in-cpumem).
+# Qwen3.8-27B (Q4_K_M) on TWO Arc Pro B60s: 2 concurrent requests at the native 256K (262144) tokens each, with the
+# mtp-Q8_0 drafter and all dense-attention KV on the GPUs. 2-GPU sibling of start-qwen38-1gpu.sh; fork build in
+# build-rebased/ (branch dense-attn-kv-in-cpumem). Uses --kv-offload-swa-only: if a configuration does not fit, the dense
+# layers that don't fit spill to host RAM (slow) instead of failing.
 #
-#   ./start-qwen38-2gpu.sh                          # 1 slot x 256K, MTP
-#   NP=2 ./start-qwen38-2gpu.sh                     # 2 concurrent 256K requests, no drafter
-#   NP=4 CTX_PER_SEQ=114688 ./start-qwen38-2gpu.sh  # 4 concurrent 112K requests
+#   ./start-qwen38-2gpu.sh                    # 2 x 256K, MTP drafter, layer split balanced automatically (27,37)
+#   SPEC=none ./start-qwen38-2gpu.sh          # 2 x 256K, no drafter: faster prefill, slower decode
+#   NP=4 ./start-qwen38-2gpu.sh               # 4 x 256K, no drafter (the most that fits at 256K)
+#   NP=1 ./start-qwen38-2gpu.sh               # 1 x 256K, MTP drafter
+#   MODEL=.../Qwen3.8-27B-Q8_0.gguf SPEC=none ./start-qwen38-2gpu.sh   # Q8_0 weights, 2 x 256K
 #
-# Model: the ggml-org 8-bit GGUFs in ~/models/ggml-org/Qwen3.8-27B-GGUF (Qwen3.8-27B-Q8_0.gguf + the
-# mtp-Qwen3.8-27B-Q8_0.gguf draft head).
+# Models in ~/models/ggml-org/Qwen3.8-27B-GGUF: Qwen3.8-27B-Q4_K_M.gguf and the mtp-Qwen3.8-27B-Q8_0.gguf drafter.
+# Q4_K_M vs Q8_0, measured 2026-12-07: wikitext-2 PPL (512 ctx, 580 chunks) 6.9999 vs 6.9546 (+0.65%). With the same
+# mtp-Q8_0 drafter, both accept ~70% of drafts and Q4_K_M decodes ~28% faster (44.7 vs 34.9 t/s, short context).
+# Q4_K_M weights are ~8.7 GB per GPU (token_embd stays in host RAM), which leaves room for 256K contexts.
 #
-# Weights ~27 GB Q8_0 -> ~13 GB per GPU with -sm layer (token_embd stays in host RAM), ~1.6x the 1-GPU Q4_K_M:
-# expect lower short-context decode, but each GPU has its own PCIe link for the host-layer KV copies.
-#
-# NOT MEASURED: the VRAM envelope below is ESTIMATED from the 1-GPU measurements (overheads taken per GPU, which is
-# conservative). Watch xpu-smi on the first runs; set RESIDENT by hand once you have the real numbers.
+# MEASURED 2026-12-07 at 262144 per slot, q4_0 KV, all 16 dense layers on the GPUs; xpu-smi MiB (SYCL0 / SYCL1, of
+# 24480), every slot filled to ~254-262K at once; greedy decoding:
+#   NP=2 mtp  TS=27,37  startup 19298 / 19327, peak 19930 / 19647. Prefill 342 t/s per slot; decode 23.2 t/s with one
+#                       slot active, 13.4 + 13.4 with both; ~76% of drafts accepted. (TS=1,1: 21196 / 17430)
+#   NP=2 none TS=33,31  startup 16990 / 17149, peak 17310 / 17468. Prefill 518 t/s per slot; decode 12.3 t/s with one
+#                       slot active, 8.8 + 8.8 with both.
+#   NP=4 none TS=1,1    startup 23113 / 23814, peak 23325 / 24025. 4 x 260K prefill took 42 min in total (~400 t/s
+#                       across the slots). NP=5 does not fit: each 256K slot adds ~2.3 GB of KV per GPU.
+# With MTP, decode is 1.5-1.9x faster but prefill is 1.5x slower: a fresh 254K prompt costs ~4 min more, which ~6.5K
+# output tokens win back. Multi-turn chats, where most of each prompt is already cached, favour MTP. At NP>2 x 256K the
+# drafter (~5 GB at 256K, on SYCL0) does not fit, so SPEC defaults to none there.
 #
 # Knobs (environment variables):
-#   NP           parallel slots, 1-8 (default 1)
+#   NP           parallel slots, 1-8 (default 2)
 #   CTX_PER_SEQ  context per slot, tokens (default and max 262144 = the model's native context)
+#   SPEC         mtp (default for NP<=2) | none (default for NP>2)
 #   KVQ          fast (q4_0, default) | exact (q8_0)
-#   SPEC         mtp (default for NP=1) | none (default for NP>1: at 256K the drafter's VRAM costs more resident layers
-#                than it gains, as on 1 GPU at NP=2)
+#   TS           layer split SYCL0,SYCL1 (default: computed to balance VRAM, see below)
 #   RESIDENT     dense layers kept on the GPUs (0-16, spread over both); default: as many as fit the estimate
 #   ARRIVALS     staggered (default, -cb) | waves (-nocb)
 #   CONVS        conversations to keep warm in the host prompt cache (default 2*NP)
-#   TS           tensor split SYCL0,SYCL1 (default 1,1; the output head lands on SYCL1, the MTP drafter on SYCL0)
 #   MODEL, MTP_MODEL, UB, PORT, FORCE=1 (skip the envelope checks)
 source ~/working/intel/oneapi/setvars.sh >/dev/null 2>&1
 
-NP=${NP:-1}
+NP=${NP:-2}
 CTX_PER_SEQ=${CTX_PER_SEQ:-262144}
 KVQ=${KVQ:-fast}
 ARRIVALS=${ARRIVALS:-staggered}
 CONVS=${CONVS:-$(( 2 * NP ))}
-TS=${TS:-1,1}
 PORT=${PORT:-8080}
 FORCE=${FORCE:-0}
 HERE=$(cd "$(dirname "$0")" && pwd)
 BIN=${BIN:-$HERE/build-rebased/bin/llama-server}
 G=/home/jagane/models/ggml-org/Qwen3.8-27B-GGUF
-MODEL=${MODEL:-$G/Qwen3.8-27B-Q8_0.gguf}
+MODEL=${MODEL:-$G/Qwen3.8-27B-Q4_K_M.gguf}
 MTP_MODEL=${MTP_MODEL:-$G/mtp-Qwen3.8-27B-Q8_0.gguf}
 
 if [ $NP -lt 1 ] || [ $NP -gt 8 ]; then echo "NP must be 1-8"; exit 1; fi
-[ $NP -eq 1 ] && SPEC=${SPEC:-mtp} || SPEC=${SPEC:-none}
+[ $NP -le 2 ] && SPEC=${SPEC:-mtp} || SPEC=${SPEC:-none}
+case $SPEC in mtp|none) ;; *) echo "SPEC must be mtp|none"; exit 1 ;; esac
 case $KVQ in
   fast)  CTK=q4_0; CTV=q4_0; BPT=1152 ;;   # bytes per token per dense layer (K+V)
   exact) CTK=q8_0; CTV=q8_0; BPT=2176 ;;
   *) echo "KVQ must be fast|exact"; exit 1 ;;
 esac
-case $SPEC in mtp|none) ;; *) echo "SPEC must be mtp|none"; exit 1 ;; esac
+case $ARRIVALS in
+  staggered) CB="-cb" ;;
+  waves)     CB="-nocb" ;;
+  *) echo "ARRIVALS must be staggered|waves"; exit 1 ;;
+esac
 [ -z "$UB" ] && { [ $NP -le 2 ] && UB=1024 || UB=512; }
 
 [ -f "$MODEL" ] || { echo "error: $MODEL not found"; exit 1; }
 [ $SPEC = mtp ] && [ ! -f "$MTP_MODEL" ] && { echo "error: $MTP_MODEL not found"; exit 1; }
-
-SPEC_ARGS=""
-[ $SPEC = mtp ] && SPEC_ARGS="-md $MTP_MODEL -devd SYCL0 --spec-type draft-mtp --spec-draft-n-max 3"
-
-# --- VRAM envelope (ESTIMATED, MiB of 24480 per GPU) ---
-# Weights on the GPUs: the GGUF minus token_embd (Q8_0, 248K x 5120, stays in host RAM), split over the two cards.
-MODEL_MIB=$(( $(stat -c %s "$MODEL") / 1048576 ))
-W_GPU=$(( (MODEL_MIB - 1300) / 2 ))
-# Non-weight overhead per GPU, from the 1-GPU startup measurements (BASE - model size) with no drafter:
-# NP=1 q4_0 1650 / q8_0 1987; each extra slot +976 (q4_0) / +1314 (q8_0). Includes the 3 staging buffers.
-# Measured at 114688/slot; the staging buffers (3 per GPU, NP*CTX_PER_SEQ*BPT each) scale with the context.
-case $CTK in q4_0) OVH=$(( 1650 + (NP - 1) * 976 )) ;; q8_0) OVH=$(( 1987 + (NP - 1) * 1314 )) ;; esac
-OVH=$(( OVH + 3 * NP * (CTX_PER_SEQ - 114688) * BPT / 1048576 ))
-# MTP: measured +1822 (NP=1) / +2283 (NP=2) with the Q4_0 drafter; the Q8_0 drafter is ~1415 MiB larger. On SYCL0.
-MTP_MIB=0
-if [ $SPEC = mtp ]; then
-  MTP_MIB=$(( 1822 + (NP - 1) * 461 + $(stat -c %s "$MTP_MODEL") / 1048576 - 1602 ))
-  # the drafter's own KV (1 layer, f16: 4 KiB/token) also scales with the context
-  MTP_MIB=$(( MTP_MIB + NP * (CTX_PER_SEQ - 114688) * 4096 / 1048576 ))
-fi
-GPU0=$(( W_GPU + OVH + MTP_MIB ))
-GPU1=$(( W_GPU + OVH ))
-BUDGET=22528   # startup VRAM limit per GPU: ~1.9 GiB free for decode scratch
-WORST=$(( GPU0 > GPU1 ? GPU0 : GPU1 ))
-if [ $WORST -gt $BUDGET ] && [ $FORCE != 1 ]; then
-  echo "refusing: NP=$NP SPEC=$SPEC KV=$CTK is estimated at ~$GPU0 / $GPU1 MiB per GPU, over the $BUDGET MiB budget (FORCE=1 to try)"; exit 1
-fi
 if [ $CTX_PER_SEQ -gt 262144 ] && [ $FORCE != 1 ]; then
   echo "refusing: CTX_PER_SEQ=$CTX_PER_SEQ > 262144, the model's native context (FORCE=1 to try)"; exit 1
 fi
 
-# resident dense layers: spread evenly over the 16, so each GPU gets ~half; each costs NP*CTX_PER_SEQ*BPT on its GPU.
-# A GPU has 8 dense layers; once 5 of them fit, all 8 do (its 3 staging buffers go away) -> all 16.
+SPEC_ARGS=""
+[ $SPEC = mtp ] && SPEC_ARGS="-md $MTP_MODEL -devd SYCL0 --spec-type draft-mtp --spec-draft-n-max 3"
+
+# --- VRAM envelope (ESTIMATED from the 1-GPU measurements, MiB of 24480 per GPU) ---
+# The estimate runs ~1-2 GB below what xpu-smi shows (see MEASURED above) and BUDGET leaves ~1.9 GB for that.
+# token_embd stays in host RAM; output.weight lands on SYCL1. Sizes read from the GGUF (Q8_0 sizes if that fails).
+read EMBD_MIB HEAD_MIB < <(python3 -c "import sys; sys.path.insert(0, '$HERE/gguf-py'); from gguf import GGUFReader
+s = {t.name: t.n_bytes >> 20 for t in GGUFReader(sys.argv[1]).tensors}; print(s['token_embd.weight'], s['output.weight'])" \
+  "$MODEL" 2>/dev/null)
+[ -z "$HEAD_MIB" ] && { EMBD_MIB=1288; HEAD_MIB=1288; }
+MODEL_MIB=$(( $(stat -c %s "$MODEL") / 1048576 ))
+W_GPU=$(( (MODEL_MIB - EMBD_MIB) / 2 ))
+W_LAYER=$(( (MODEL_MIB - EMBD_MIB - HEAD_MIB) / 64 ))   # 64 layers; every 4th (3, 7, ..., 63) is dense attention
+# Non-weight overhead per GPU, from the 1-GPU startup measurements (BASE - model size) with no drafter:
+# NP=1 q4_0 1650 / q8_0 1987; each extra slot +976 (q4_0) / +1314 (q8_0). Includes the 3 staging buffers
+# (NP*CTX_PER_SEQ*BPT each), measured at 114688/slot; they scale with the context.
+case $CTK in q4_0) OVH=$(( 1650 + (NP - 1) * 976 )) ;; q8_0) OVH=$(( 1987 + (NP - 1) * 1314 )) ;; esac
+OVH=$(( OVH + 3 * NP * (CTX_PER_SEQ - 114688) * BPT / 1048576 ))
+# MTP drafter, on SYCL0: measured +1822 (NP=1) / +2283 (NP=2) with the Q4_0 drafter (1602 MiB file), plus the file
+# size difference, plus its own KV (1 layer, f16: 4 KiB/token), which scales with the context.
+MTP_MIB=0
+if [ $SPEC = mtp ]; then
+  MTP_MIB=$(( 1822 + (NP - 1) * 461 + $(stat -c %s "$MTP_MODEL") / 1048576 - 1602 ))
+  MTP_MIB=$(( MTP_MIB + NP * (CTX_PER_SEQ - 114688) * 4096 / 1048576 ))
+fi
+GPU0=$(( W_GPU + OVH + MTP_MIB ))
+GPU1=$(( W_GPU + OVH ))
+BUDGET=22528
+WORST=$(( GPU0 > GPU1 ? GPU0 : GPU1 ))
+if [ $WORST -gt $BUDGET ] && [ $FORCE != 1 ]; then
+  echo "refusing: NP=$NP SPEC=$SPEC KV=$CTK is estimated at ~$GPU0 / $GPU1 MiB per GPU, over the $BUDGET MiB budget (FORCE=1 to try)"; exit 1
+fi
+
+# Resident dense layers, spread evenly over the 16 (8 per GPU); each costs NP*CTX_PER_SEQ*BPT on its GPU. Once 5 fit
+# on a GPU, all 8 do (its 3 staging buffers go away) -> all 16. Sized from the worse GPU, before balancing.
 LAYER_MIB=$(( NP * CTX_PER_SEQ * BPT / 1048576 + 1 ))
 if [ -z "$RESIDENT" ]; then
   PER_GPU=$(( (BUDGET - WORST) / LAYER_MIB ))
@@ -98,34 +118,41 @@ fi
 [ $RESIDENT -gt 16 ] && RESIDENT=16
 export LLAMA_KVOS_RESIDENT=$RESIDENT
 
-case $ARRIVALS in
-  staggered) CB="-cb" ;;
-  waves)     CB="-nocb" ;;
-  *) echo "ARRIVALS must be staggered|waves"; exit 1 ;;
-esac
+# --- Layer split: move whole layers to even out VRAM ---
+# Measured with no drafter at TS=1,1, SYCL1 runs ~700 MiB above SYCL0 (output head on SYCL1, offset by ~590 MiB of
+# other buffers on SYCL0). The drafter adds MTP_MIB to SYCL0. An average layer costs its weights plus 1/4 of a resident
+# dense layer's KV. Matches the measured best splits: NP=2 mtp -> 27,37; NP=2 none -> 33,31.
+if [ -z "$TS" ]; then
+  D=$(( MTP_MIB - 700 ))                              # SYCL0 minus SYCL1 at an even split
+  PER=$(( W_LAYER + (RESIDENT == 16 ? LAYER_MIB / 4 : 0) ))
+  if [ $D -ge 0 ]; then K=$(( (D + PER) / (2 * PER) )); else K=$(( -((-D + PER) / (2 * PER)) )); fi
+  [ $K -gt 16 ] && K=16; [ $K -lt -16 ] && K=-16
+  TS="$(( 32 - K )),$(( 32 + K ))"
+else
+  K=0   # hand-set TS: estimates below assume an even split
+fi
+GPU0=$(( GPU0 - K * PER )); GPU1=$(( GPU1 + K * PER + 700 ))   # for the printed estimate only
 
-# host prompt cache: one saved conversation = its dense KV (16 layers) + recurrent state (~150 MB).
-# 62 GB host RAM also holds the pinned KV of the live non-resident layers; capped at 16 GiB.
+# Host prompt cache: one saved conversation = its dense KV (16 layers) + recurrent state (~150 MB), capped at 16 GiB.
+# Host RAM also holds the pinned KV of any non-resident layers.
 PER_CONV_MIB=$(( CTX_PER_SEQ * 16 * BPT / 1048576 + 150 ))
 CRAM=$(( CONVS * PER_CONV_MIB ))
 [ $CRAM -gt 16384 ] && CRAM=16384
 [ $CRAM -lt 4096 ] && CRAM=4096
-
-# host RAM: the pinned KV of the non-resident layers (allocated at startup) + the prompt cache (fills over time)
 HOST_KV=$(( (16 - RESIDENT) * LAYER_MIB ))
 AVAIL=$(( $(awk '/MemAvailable/ {print $2}' /proc/meminfo) / 1024 ))
 if [ $(( HOST_KV + CRAM )) -gt $AVAIL ]; then
   echo "warning: host KV ${HOST_KV} MiB + prompt cache ${CRAM} MiB > ${AVAIL} MiB available RAM (lower CONVS, NP or CTX_PER_SEQ)"
 fi
 
-# Copy queue: needs the event-record fix (commit 2eaa7744f); without it the copies race the attention.
+# Build checks. Copy queue: needs the event-record fix (commit 2eaa7744f); without it the copies race the attention.
 [ "${IN_ORDER_COPIES:-0}" = 1 ] && export GGML_SCHED_PREFETCH_SYNC=1
 if ! grep -q 'ext_oneapi_submit_barrier()));' "$HERE/ggml/src/ggml-sycl/ggml-sycl.cpp" 2>/dev/null || \
    [ "$(dirname "$BIN")/libggml-sycl.so" -ot "$HERE/ggml/src/ggml-sycl/ggml-sycl.cpp" ]; then
   echo "warning: $BIN may predate the copy-queue fix; forcing in-order copies"; export GGML_SCHED_PREFETCH_SYNC=1
 fi
-# speculation needs the SYCL gated-delta-net replay (commit 30207a07c): without it every recurrent layer runs on the CPU
-if [ $SPEC != none ] && { ! grep -q 'ggml_sycl_gdn_replay' "$HERE/ggml/src/ggml-sycl/gated_delta_net.cpp" 2>/dev/null || \
+# Speculation needs the SYCL gated-delta-net replay (upstream e89795bf7); without it every recurrent layer runs on the CPU.
+if [ $SPEC != none ] && { ! grep -q 'gdn_replay' "$HERE/ggml/src/ggml-sycl/gated_delta_net.cpp" 2>/dev/null || \
    [ "$(dirname "$BIN")/libggml-sycl.so" -ot "$HERE/ggml/src/ggml-sycl/gated_delta_net.cpp" ]; }; then
   echo "warning: $BIN may lack the SYCL GDN replay kernel: with SPEC=$SPEC the recurrent layers would run on the CPU (3x slower prefill)"
 fi
@@ -137,8 +164,8 @@ export GGML_SYCL_HOST_PINNED_MEM_2G=1
 export GGML_SYCL_FA_ONEDNN_MAX_KV=32768
 
 RES0=$(( (RESIDENT + 1) / 2 )); RES1=$(( RESIDENT / 2 ))
-echo "qwen3.8 q8_0 2gpu: NP=$NP ctx/slot=$CTX_PER_SEQ KV=$CTK/$CTV spec=$SPEC resident=$RESIDENT/16 ub=$UB ts=$TS arrivals=$ARRIVALS host-kv=${HOST_KV}MiB cache-ram=${CRAM}MiB model=$(basename $MODEL)"
-echo "  est. startup VRAM (unmeasured): SYCL0 ~$(( GPU0 + RES0 * LAYER_MIB - (RES0 >= 8 ? 3 * LAYER_MIB : 0) )) MiB, SYCL1 ~$(( GPU1 + RES1 * LAYER_MIB - (RES1 >= 8 ? 3 * LAYER_MIB : 0) )) MiB"
+echo "qwen3.8 2gpu: NP=$NP ctx/slot=$CTX_PER_SEQ KV=$CTK/$CTV spec=$SPEC resident=$RESIDENT/16 ub=$UB ts=$TS arrivals=$ARRIVALS host-kv=${HOST_KV}MiB cache-ram=${CRAM}MiB model=$(basename $MODEL)"
+echo "  est. startup VRAM (runs ~1-2 GB low): SYCL0 ~$(( GPU0 + RES0 * LAYER_MIB - (RES0 >= 8 ? 3 * LAYER_MIB : 0) )) MiB, SYCL1 ~$(( GPU1 + RES1 * LAYER_MIB - (RES1 >= 8 ? 3 * LAYER_MIB : 0) )) MiB"
 exec $BIN -m $MODEL --alias Qwen3.8-27B -sm layer -ts $TS -ngl 99 -fa on \
      --kv-offload-swa-only -ctk $CTK -ctv $CTV \
      -c $(( NP * CTX_PER_SEQ )) -np $NP -b 2048 -ub $UB $CB -cram $CRAM $SPEC_ARGS \
