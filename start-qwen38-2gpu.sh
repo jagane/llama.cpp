@@ -26,6 +26,19 @@
 # With MTP, decode is 1.5-1.9x faster but prefill is 1.5x slower: a fresh 254K prompt costs ~4 min more, which ~6.5K
 # output tokens win back. Multi-turn chats, where most of each prompt is already cached, favour MTP. At NP>2 x 256K the
 # drafter (~5 GB at 256K, on SYCL0) does not fit, so SPEC defaults to none there.
+# (The numbers above predate the tuning below.)
+#
+# TUNED 2026-12-07 (NP=2 mtp, TS=27,37, same 2 x ~254K test). The settings: oneDNN SDPA for prefill attention at any
+# KV length (GGML_SYCL_FA_ONEDNN_MAX_KV=0), drafter KV in q4_0 (-ctkd/-ctvd), 4 draft tokens, and -b 8192.
+#   startup = peak 20295 / 19539 MiB. Prefill of both slots 1027 s (was 1463 s; ~472 t/s per slot, was 342). Decode
+#   28.1 t/s with one slot active (was 23.2), 17.8 + 16.9 with both (was 13.6 + 13.2); ~72% of drafts accepted.
+#   - oneDNN at long KV: per 1024-token ubatch at 256K, 177 ms per layer vs 347 ms for the MKL path. The longest call
+#     stays far under the xe 640 ms preempt timeout; no DEVICE_LOST seen. ONEDNN_MAX_KV=32768 restores the old cap.
+#   - Draft length 4: verify = 5 tokens x 6 query heads per KV head = 30 rows, inside one 32-row tile of the DPAS FA
+#     kernel. A 6-token verify (n-max 5) needs two passes over the KV. +14% decode at 128K, no change at 16K.
+#   - -b 8192: after each batch, the drafter catch-up syncs both GPUs and drains the layer pipeline. Bigger batches
+#     sync less often: MTP prefill +19% at 16K (the drafter's own GPU time is only ~30 ms per 1024 tokens).
+#     Cost: while one slot prefills, the other slot's decode waits for a whole batch (BATCH=2048 for the old behaviour).
 #
 # Knobs (environment variables):
 #   NP           parallel slots, 1-8 (default 2)
@@ -36,6 +49,9 @@
 #   RESIDENT     dense layers kept on the GPUs (0-16, spread over both); default: as many as fit the estimate
 #   ARRIVALS     staggered (default, -cb) | waves (-nocb)
 #   CONVS        conversations to keep warm in the host prompt cache (default 2*NP)
+#   BATCH        logical batch, tokens (default 8192 with SPEC=mtp, 2048 with none)
+#   DRAFT_N      draft tokens per verify (default 4)
+#   ONEDNN_MAX_KV  GGML_SYCL_FA_ONEDNN_MAX_KV (default 0 = oneDNN prefill attention at any KV length)
 #   MODEL, MTP_MODEL, UB, PORT, FORCE=1 (skip the envelope checks)
 source ~/working/intel/oneapi/setvars.sh >/dev/null 2>&1
 
@@ -66,6 +82,8 @@ case $ARRIVALS in
   *) echo "ARRIVALS must be staggered|waves"; exit 1 ;;
 esac
 [ -z "$UB" ] && { [ $NP -le 2 ] && UB=1024 || UB=512; }
+[ $SPEC = mtp ] && BATCH=${BATCH:-8192} || BATCH=${BATCH:-2048}
+DRAFT_N=${DRAFT_N:-4}
 
 [ -f "$MODEL" ] || { echo "error: $MODEL not found"; exit 1; }
 [ $SPEC = mtp ] && [ ! -f "$MTP_MODEL" ] && { echo "error: $MTP_MODEL not found"; exit 1; }
@@ -74,7 +92,7 @@ if [ $CTX_PER_SEQ -gt 262144 ] && [ $FORCE != 1 ]; then
 fi
 
 SPEC_ARGS=""
-[ $SPEC = mtp ] && SPEC_ARGS="-md $MTP_MODEL -devd SYCL0 --spec-type draft-mtp --spec-draft-n-max 3"
+[ $SPEC = mtp ] && SPEC_ARGS="-md $MTP_MODEL -devd SYCL0 --spec-type draft-mtp --spec-draft-n-max $DRAFT_N -ctkd $CTK -ctvd $CTV"
 
 # --- VRAM envelope (ESTIMATED from the 1-GPU measurements, MiB of 24480 per GPU) ---
 # The estimate runs ~1-2 GB below what xpu-smi shows (see MEASURED above) and BUDGET leaves ~1.9 GB for that.
@@ -92,13 +110,18 @@ W_LAYER=$(( (MODEL_MIB - EMBD_MIB - HEAD_MIB) / 64 ))   # 64 layers; every 4th (
 case $CTK in q4_0) OVH=$(( 1650 + (NP - 1) * 976 )) ;; q8_0) OVH=$(( 1987 + (NP - 1) * 1314 )) ;; esac
 OVH=$(( OVH + 3 * NP * (CTX_PER_SEQ - 114688) * BPT / 1048576 ))
 # MTP drafter, on SYCL0: measured +1822 (NP=1) / +2283 (NP=2) with the Q4_0 drafter (1602 MiB file), plus the file
-# size difference, plus its own KV (1 layer, f16: 4 KiB/token), which scales with the context.
+# size difference, plus its own KV (1 layer, sized as f16: 4 KiB/token), which scales with the context. With the
+# q4_0 drafter KV, MTP_EXTRA below corrects the total to the measured value.
 MTP_MIB=0
 if [ $SPEC = mtp ]; then
   MTP_MIB=$(( 1822 + (NP - 1) * 461 + $(stat -c %s "$MTP_MODEL") / 1048576 - 1602 ))
   MTP_MIB=$(( MTP_MIB + NP * (CTX_PER_SEQ - 114688) * 4096 / 1048576 ))
 fi
-GPU0=$(( W_GPU + OVH + MTP_MIB ))
+# Measured: with the tuned settings (q4_0 drafter KV, oneDNN uncapped) SYCL0 starts ~1000 MiB above this estimate; the
+# cause is not isolated. It is left out of MTP_MIB so the layer split stays the measured 27,37.
+MTP_EXTRA=0
+[ $SPEC = mtp ] && MTP_EXTRA=1000
+GPU0=$(( W_GPU + OVH + MTP_MIB + MTP_EXTRA ))
 GPU1=$(( W_GPU + OVH ))
 BUDGET=22528
 WORST=$(( GPU0 > GPU1 ? GPU0 : GPU1 ))
@@ -161,12 +184,12 @@ fi
 export GGML_SYCL_ENABLE_GRAPH=${GGML_SYCL_ENABLE_GRAPH:-0}
 export GGML_SYCL_XMX_MAX_COLS=160
 export GGML_SYCL_HOST_PINNED_MEM_2G=1
-export GGML_SYCL_FA_ONEDNN_MAX_KV=32768
+export GGML_SYCL_FA_ONEDNN_MAX_KV=${ONEDNN_MAX_KV:-0}   # 0: oneDNN SDPA for prefill attention at any KV length, see TUNED
 
 RES0=$(( (RESIDENT + 1) / 2 )); RES1=$(( RESIDENT / 2 ))
-echo "qwen3.8 2gpu: NP=$NP ctx/slot=$CTX_PER_SEQ KV=$CTK/$CTV spec=$SPEC resident=$RESIDENT/16 ub=$UB ts=$TS arrivals=$ARRIVALS host-kv=${HOST_KV}MiB cache-ram=${CRAM}MiB model=$(basename $MODEL)"
+echo "qwen3.8 2gpu: NP=$NP ctx/slot=$CTX_PER_SEQ KV=$CTK/$CTV spec=$SPEC resident=$RESIDENT/16 ub=$UB b=$BATCH ts=$TS arrivals=$ARRIVALS host-kv=${HOST_KV}MiB cache-ram=${CRAM}MiB model=$(basename $MODEL)"
 echo "  est. startup VRAM (runs ~1-2 GB low): SYCL0 ~$(( GPU0 + RES0 * LAYER_MIB - (RES0 >= 8 ? 3 * LAYER_MIB : 0) )) MiB, SYCL1 ~$(( GPU1 + RES1 * LAYER_MIB - (RES1 >= 8 ? 3 * LAYER_MIB : 0) )) MiB"
 exec $BIN -m $MODEL --alias Qwen3.8-27B -sm layer -ts $TS -ngl 99 -fa on \
      --kv-offload-swa-only -ctk $CTK -ctv $CTV \
-     -c $(( NP * CTX_PER_SEQ )) -np $NP -b 2048 -ub $UB $CB -cram $CRAM $SPEC_ARGS \
+     -c $(( NP * CTX_PER_SEQ )) -np $NP -b $BATCH -ub $UB $CB -cram $CRAM $SPEC_ARGS \
      --jinja --temp 1.0 --top-p 0.95 --top-k 20 --host 0.0.0.0 --port $PORT
