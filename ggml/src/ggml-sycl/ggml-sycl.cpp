@@ -8555,7 +8555,10 @@ void * ggml_backend_sycl_comm_init(ggml_backend_t * backends, size_t n_backends)
     ctx->comm_exchange = ggml_sycl_comm_exchange;
 #else
     // SYCL_ENABLE_DEFAULT_CONTEXTS=1 sets comm_exchange_fast on Linux - PR #30956
-    ctx->comm_exchange = (sctx0->stream()->get_context() == sctx1->stream()->get_context())
+    // GGML_SYCL_COMM_FAST=0: use the host-wait path, for drivers that cannot wait on an event of another device
+    const char * fast_env = getenv("GGML_SYCL_COMM_FAST");
+    const bool   fast_ok  = fast_env == nullptr || atoi(fast_env) != 0;
+    ctx->comm_exchange = (fast_ok && sctx0->stream()->get_context() == sctx1->stream()->get_context())
                        ? ggml_sycl_comm_exchange_fast
                        : ggml_sycl_comm_exchange;
 #endif
