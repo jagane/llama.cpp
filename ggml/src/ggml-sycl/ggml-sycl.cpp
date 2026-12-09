@@ -1146,6 +1146,37 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
+// Read n_copies rows in a few large copies. -sm tensor reads split tensors this way (e.g. the KV cache for a slot
+// save); the generic fallback does one get_tensor per row, ~11 us each.
+static void ggml_backend_sycl_buffer_get_tensor_2d(ggml_backend_buffer_t buffer, const ggml_tensor * tensor,
+                                                   void * data, size_t offset, size_t size,
+                                                   size_t n_copies, size_t stride_tensor,
+                                                   size_t stride_data) {
+    char * dst = (char *) data;
+    if (stride_tensor != size) {
+        // src rows not contiguous: same as the generic fallback
+        for (size_t i = 0; i < n_copies; ++i) {
+            ggml_backend_sycl_buffer_get_tensor(buffer, tensor, dst + i * stride_data, offset + i * stride_tensor, size);
+        }
+        return;
+    }
+    if (stride_data == size) {
+        ggml_backend_sycl_buffer_get_tensor(buffer, tensor, dst, offset, n_copies * size);
+        return;
+    }
+
+    // src rows are contiguous: read up to 64 MiB of rows at once into a host buffer, then scatter them
+    const size_t      rows_per_chunk = std::max<size_t>(1, (64u << 20) / size);
+    std::vector<char> tmp(std::min(rows_per_chunk, n_copies) * size);
+    for (size_t i0 = 0; i0 < n_copies; i0 += rows_per_chunk) {
+        const size_t n = std::min(rows_per_chunk, n_copies - i0);
+        ggml_backend_sycl_buffer_get_tensor(buffer, tensor, tmp.data(), offset + i0 * size, n * size);
+        for (size_t i = 0; i < n; ++i) {
+            memcpy(dst + (i0 + i) * stride_data, tmp.data() + i * size, size);
+        }
+    }
+}
+
 #ifdef GGML_SYCL_SUPPORT_LEVEL_ZERO_API
 static bool ggml_sycl_is_l0_discrete_gpu(int device) {
     return ggml_sycl_info().devices[device].l0_discrete_gpu;
@@ -1343,7 +1374,7 @@ static const ggml_backend_buffer_i ggml_backend_sycl_buffer_interface = {
     /* .set_tensor      = */ ggml_backend_sycl_buffer_set_tensor,
     /* .get_tensor      = */ ggml_backend_sycl_buffer_get_tensor,
     /* .set_tensor_2d   = */ ggml_backend_sycl_buffer_set_tensor_2d,
-    /* .get_tensor_2d   = */ NULL,
+    /* .get_tensor_2d   = */ ggml_backend_sycl_buffer_get_tensor_2d,
     /* .cpy_tensor      = */ ggml_backend_sycl_buffer_cpy_tensor,
     /* .clear           = */ ggml_backend_sycl_buffer_clear,
     /* .reset           = */ ggml_backend_sycl_buffer_reset,
