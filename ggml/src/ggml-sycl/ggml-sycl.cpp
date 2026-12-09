@@ -8362,7 +8362,8 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                            (op->src[1]->type == GGML_TYPE_I64 || op->src[1]->type == GGML_TYPE_I32);
                 // the destination can be in pinned host memory, but not for the types that are quantized on the host
                 const ggml_backend_buffer_t buf = op->view_src ? op->view_src->buffer : op->buffer;
-                if (res && buf != nullptr && !ggml_backend_buffer_is_sycl(buf)) {
+                // a meta (tensor split) buffer is not host memory, the meta backend checks its device parts
+                if (res && buf != nullptr && !ggml_backend_buffer_is_sycl(buf) && ggml_backend_buffer_is_host(buf)) {
                     res = buf->buft->iface.get_name == ggml_backend_sycl_host_buffer_type_name &&
                           g_ggml_sycl_enable_host_pinned_mem && ggml_blck_size(op->type) != QK_K;
                 }
