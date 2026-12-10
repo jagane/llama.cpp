@@ -2670,6 +2670,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_CONT_BATCHING"));
     add_opt(common_arg(
+        {"--fair-prefill"},
+        {"--no-fair-prefill"},
+        string_format("share the prompt tokens of each batch between the slots that have a prompt to process, in whole "
+                      "ubatches, instead of filling the batch from the first slot (default: %s)", params.fair_prefill ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.fair_prefill = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_FAIR_PREFILL"));
+    add_opt(common_arg(
         {"-mm", "--mmproj"}, "FILE",
         "path to a multimodal projector file. see tools/mtmd/README.md\n"
         "note: if -hf is used, this argument can be omitted",
