@@ -3994,7 +3994,24 @@ private:
         if (params_base.cont_batching || batch.size() == 0) {
             bool add_ok = true; // false means the batch is full, skip remaining slots
 
+            // --fair-prefill: the slots with a prompt share the room left in the batch, see the prompt loop below
+            const auto has_prompt = [](const server_slot & slot) {
+                return slot.is_processing() && slot.can_split() &&
+                       (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) &&
+                       slot.task->type != SERVER_TASK_TYPE_TTS && slot.task->type != SERVER_TASK_TYPE_REALTIME &&
+                       slot.task->type != SERVER_TASK_TYPE_TRANSCRIBE_RT;
+            };
+            int n_prompt_slots = 0;
+            if (params_base.fair_prefill) {
+                for (const auto & slot : slots) {
+                    n_prompt_slots += has_prompt(slot);
+                }
+            }
+
             iterate(slots, [&](server_slot & slot) {
+                // the slots after this one share what this one leaves of the batch
+                const int n_prompt_share = has_prompt(slot) ? n_prompt_slots-- : 0;
+
                 if (!add_ok || batch.size() >= n_batch) {
                     return; // batch is full, skip remaining slots
                 }
@@ -4453,8 +4470,20 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
+                    // --fair-prefill: at most an equal share of the room left in the batch for this slot, in whole
+                    // ubatches when the share is at least one ubatch
+                    int32_t n_prompt_max = n_batch;
+                    if (n_prompt_share > 1) {
+                        n_prompt_max = (n_batch - batch.size()) / n_prompt_share;
+                        if (n_prompt_max >= n_ubatch) {
+                            n_prompt_max -= n_prompt_max % n_ubatch;
+                        }
+                        n_prompt_max = std::max(n_prompt_max, 1);
+                    }
+
                     // add prompt tokens for processing in the current batch
-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch &&
+                           batch.size() - n_tokens_prev < n_prompt_max) {
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
