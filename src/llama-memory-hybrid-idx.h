@@ -43,7 +43,9 @@ public:
     const layer_filter_cb & filter_idx,
                             /* K/V of the sparse attention layers in a mapped file in this dir */
                const char * attn_mmap_dir = nullptr,
-    const layer_filter_cb & filter_attn_mmap = nullptr);
+    const layer_filter_cb & filter_attn_mmap = nullptr,
+                            /* the attention KV in host memory, copied to device staging buffers (--kv-offload-swa-only); the indexer cache stays on the device */
+                     bool   attn_host = false);
 
     // Defined out of line because kpool_layout is incomplete here.
     ~llama_memory_hybrid_idx();

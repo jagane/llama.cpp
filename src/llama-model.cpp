@@ -3170,7 +3170,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             /* filter_recr       */ std::move(layers.recr),
             /* filter_idx        */ std::move(layers.idx),
             /* attn_mmap_dir     */ cparams.kv_offload_dir.empty() ? nullptr : cparams.kv_offload_dir.c_str(),
-            /* filter_attn_mmap  */ std::move(filter_attn_mmap));
+            /* filter_attn_mmap  */ std::move(filter_attn_mmap),
+            /* attn_host         */ cparams.kv_offload_swa_only && arch == LLM_ARCH_QWEN4EXP);
     }
 
     return new llama_memory_hybrid(
