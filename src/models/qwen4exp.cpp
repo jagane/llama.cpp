@@ -989,18 +989,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
     const auto * mctx_cur = inp->mctx;
 
-    // store to KV cache
-    {
-        const auto & k_idxs = inp->get_k_idxs();
-        const auto & v_idxs = inp->get_v_idxs();
-
-        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
-        ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
-    }
+    // store to KV cache, and to the staging buffer of a host layer
+    const llm_kv_stage st = build_kv_store(*this, mctx_cur, k_cur, v_cur, inp->get_k_idxs(), inp->get_v_idxs(), il, true, true);
 
     ggml_tensor * q = q_cur;
-    ggml_tensor * k = mctx_cur->get_k(ctx0, il);
-    ggml_tensor * v = mctx_cur->get_v(ctx0, il);
+    ggml_tensor * k = mctx_cur->get_k(ctx0, il, st.stage);
+    ggml_tensor * v = mctx_cur->get_v(ctx0, il, st.stage);
 
     // the selection replaces the kq_mask: split it into the streams of the K view
     const int64_t n_stream = k->ne[3];
@@ -1008,8 +1002,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
     cb(sel, "kq_mask_qsa", il);
 
+    build_kv_stage_prefetch(*this, mctx_cur, il, k, st);
+
     ggml_tensor * cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
     cb(cur, "kqv_out", il);
+
+    build_kv_stage_done(*this, mctx_cur, il, k, cur, st);
 
     // the rotation is its own inverse, so undo it on the value side of the output
     if (inp->self_v_rot[il]) {

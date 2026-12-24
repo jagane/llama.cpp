@@ -40,7 +40,9 @@ public:
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
                             /* the indexer cache exists only if this is given */
-    const layer_filter_cb & filter_idx);
+    const layer_filter_cb & filter_idx,
+                            /* the attention KV in host memory, copied to device staging buffers (--kv-offload-swa-only); the indexer cache stays on the device */
+                     bool   attn_host = false);
 
     // Defined out of line because kpool_layout is incomplete here.
     ~llama_memory_hybrid_idx();

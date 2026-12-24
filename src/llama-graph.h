@@ -1628,3 +1628,40 @@ struct llm_graph_context {
 
 // TODO: better name
 int32_t llama_relative_position_bucket(llama_pos x, llama_pos y, uint64_t n_buckets, bool bidirectional);
+
+// --kv-offload-swa-only: the KV of a host layer is copied to a staging buffer on the device, and the new KV is written to both
+struct llm_kv_stage {
+    bool          stage       = false;
+    ggml_tensor * k_stage_set = nullptr;
+    ggml_tensor * v_stage_set = nullptr;
+};
+
+// store the new KV of layer il, to the host cache and, for a staged layer, to its staging buffer
+// can_stage: the layer reads the cache (a layer that reuses the KV of another layer reads the host cache)
+llm_kv_stage build_kv_store(
+        const llm_graph_context & gctx,
+        const llama_kv_cache_context * mctx_cur,
+        ggml_tensor * k_cur,
+        ggml_tensor * v_cur,
+        ggml_tensor * k_idxs,
+        ggml_tensor * v_idxs,
+                int   il,
+               bool   store_kv,
+               bool   can_stage);
+
+// before the attention of a staged layer (k: its staging buffer view): the copy of its KV to the staging buffer
+void build_kv_stage_prefetch(
+        const llm_graph_context & gctx,
+        const llama_kv_cache_context * mctx_cur,
+                int   il,
+        ggml_tensor * k,
+        const llm_kv_stage & st);
+
+// after the attention of a staged layer (cur: its output)
+void build_kv_stage_done(
+        const llm_graph_context & gctx,
+        const llama_kv_cache_context * mctx_cur,
+                int   il,
+        ggml_tensor * k,
+        ggml_tensor * cur,
+        const llm_kv_stage & st);
