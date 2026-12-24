@@ -36,6 +36,12 @@
 #   - MTP speculation (--spec-type draft-mtp): its draft context (KV + ~1.1 GB compute) does not fit at 256K with
 #     f16 KV, even at -ub 512, draft ubatch 128, q8_0 draft KV. With q8_0 main KV it would fit, but decode would be
 #     ~1.4 x 24 t/s, below 51 t/s with f16 and no drafter.
+# PLE table: -lzm off -lm none. The default --lazy-mode auto reads the rows of tensors > 4 GiB from disk on demand;
+# here that is the 10.7 GiB per_layer_token_embd, looked up by n-gram hash at every token. The model is on a
+# spinning disk (sdc), so decode waits on seeks whenever a row is not in the page cache: varied text (sampling)
+# decoded at ~30 t/s, repetitive greedy text at ~70. -lzm off keeps the table resident; -lm none copies it into
+# process memory (~11 GB RSS), where the page cache cannot evict it. Decode, short context, top-k 20 / temp 1:
+#   -lzm auto 36.6 t/s, -lzm off 72.8 t/s, -lzm off -lm none 72.5 t/s.
 #
 # Knobs (environment variables):
 #   CTX       context, tokens (default 262144)
@@ -79,6 +85,6 @@ CRAM=$(( CONVS * PER_CONV_MIB ))
 
 echo "qwen4 cuda: ctx=$CTX np=1 KV=$KV ub=$UB b=8192 ts=20,20 cache-ram=${CRAM}MiB gpus=$GPUS"
 echo "  a 'retrying without pipeline parallelism' warning in the log means the pipeline did not fit (lower UB)"
-exec $BIN -m $MODEL --alias Qwen4-35B-A3B -sm layer -ts 20,20 -ngl 99 -fa on -fit off \
+exec $BIN -m $MODEL --alias Qwen4-35B-A3B -lzm off -lm none -sm layer -ts 20,20 -ngl 99 -fa on -fit off \
      -ctk $KV -ctv $KV -c $CTX -np 1 -b 8192 -ub $UB -cram $CRAM \
      --jinja --temp 1.0 --top-p 0.95 --top-k 20 --host 0.0.0.0 --port $PORT
