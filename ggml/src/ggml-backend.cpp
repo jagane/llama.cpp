@@ -1576,6 +1576,16 @@ static bool ggml_backend_sched_buffer_supported(ggml_backend_sched_t sched, stru
     return buft != NULL && ggml_backend_supports_buft(sched->backends[backend_id], buft);
 }
 
+// a backend can also write the pinned host memory of its own device, e.g. the host KV cache of --kv-offload-swa-only
+static bool ggml_backend_sched_buffer_writable(ggml_backend_sched_t sched, struct ggml_tensor * t, int backend_id) {
+    if (ggml_backend_sched_buffer_supported(sched, t, backend_id)) {
+        return true;
+    }
+    ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
+    ggml_backend_dev_t    dev = ggml_backend_get_device(sched->backends[backend_id]);
+    return buf != NULL && dev != NULL && ggml_backend_dev_host_buffer_type(dev) == buf->buft;
+}
+
 static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, struct ggml_tensor * node, int cur_backend_id, int * node_backend_id) {
     if (ggml_backend_supports_op(sched->backends[cur_backend_id], node)) {
         *node_backend_id = cur_backend_id;
@@ -1790,7 +1800,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         int * cur_backend_id = &tensor_backend_id(node);
         if (node->view_src != NULL) {
             const int view_backend_id = tensor_backend_id(node->view_src);
-            if (view_backend_id != -1 && (*cur_backend_id == -1 || !ggml_backend_sched_buffer_supported(sched, node->view_src, *cur_backend_id))) {
+            if (view_backend_id != -1 && (*cur_backend_id == -1 || !ggml_backend_sched_buffer_writable(sched, node->view_src, *cur_backend_id))) {
                 // An in-place result must be written to the original buffer even if the scheduler copies its inputs.
                 *cur_backend_id = -1;
                 ggml_backend_sched_set_if_supported(sched, node, view_backend_id, cur_backend_id);
